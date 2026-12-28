@@ -81,11 +81,16 @@ def main():
         page.on("popup", lambda popup: popup.close())
 
         page.goto(start_url, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(3)
         print("[LOADED]", page.url, "|", page.title())
 
-        # Click first task to trigger WebSocket connection
-        tasks = page.query_selector_all('[data-task]')
+        # Wait up to 45s for [data-task] elements to render
+        tasks = []
+        for _ in range(90):
+            tasks = page.query_selector_all('[data-task]')
+            if tasks:
+                break
+            time.sleep(0.5)
+
         print(f"[TASKS FOUND] {len(tasks)}")
         if tasks:
             try:
