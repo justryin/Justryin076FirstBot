@@ -9,13 +9,10 @@ TG = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendM
 WS_HOOK_SCRIPT = """
 (() => {
   window.__CAPTURED_R__ = null;
-  window.__WS_LOG__ = [];
   const OrigWS = window.WebSocket;
   window.WebSocket = function(url, protocols) {
-    window.__WS_LOG__.push("OPEN: " + url);
     const ws = protocols ? new OrigWS(url, protocols) : new OrigWS(url);
     ws.addEventListener("message", (event) => {
-      window.__WS_LOG__.push("MSG: " + String(event.data).slice(0, 120));
       if (typeof event.data === "string" && event.data.startsWith("r:")) {
         window.__CAPTURED_R__ = event.data.slice(2);
       }
@@ -32,21 +29,22 @@ def decode_r(encoded_str):
     cipher = raw[5:]
     return bytes([cipher[i] ^ key[i % 5] for i in range(len(cipher))]).decode("utf-8", errors="ignore")
 
-def send_tg(msg):
-    requests.post(TG, json={"chat_id": CHAT, "text": msg, "disable_web_page_preview": True}, timeout=20)
+def send_tg(msg, add_resolve_btn=False):
+    payload = {"chat_id": CHAT, "text": msg, "disable_web_page_preview": True}
+    if add_resolve_btn:
+        payload["reply_markup"] = {
+            "inline_keyboard": [
+                [{"text": "🔄 Resolve This Link", "callback_data": "byp|0"}]
+            ]
+        }
+    requests.post(TG, json=payload, timeout=20)
 
 def main():
-    final_url = None
-    current_url = TARGET_URL
-
+    extracted_url = None
     with Stealth().use_sync(sync_playwright()) as p:
         browser = p.chromium.launch(
             headless=True,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-            ],
+            args=["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"],
         )
         context = browser.new_context(
             viewport={"width": 1366, "height": 768},
@@ -55,58 +53,43 @@ def main():
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
         )
         context.add_init_script(WS_HOOK_SCRIPT)
+        context.on("page", lambda p_new: p_new.close())
+
         page = context.new_page()
+        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(3)
 
-        popups = []
-        context.on("page", lambda p_new: popups.append(p_new))
-
-        page.goto(TARGET_URL, wait_until="networkidle", timeout=30000)
-        print("[INITIAL HTML]", page.evaluate("() => document.body.innerHTML.slice(0, 1200)"))
-
-        init_btn = page.query_selector("button, a.btn")
-        if init_btn:
-            print("[CLICKING INITIAL BUTTON]", init_btn.inner_text().strip())
-            init_btn.click(force=True)
-            time.sleep(3)
-            print("[AFTER CLICK HTML]", page.evaluate("() => document.body.innerHTML.slice(0, 1200)"))
-            print("[POPUPS OPENED]", [p_i.url for p_i in popups])
-
-        for i in range(40):
-            r_val = page.evaluate("() => window.__CAPTURED_R__")
-            if r_val:
-                final_url = decode_r(r_val)
-                print("[DECODED WS R]", final_url)
-                break
-
-            tasks = page.query_selector_all('[data-task], .d30-task, [class*="task"]')
-            if tasks and i == 0:
-                print(f"[FOUND {len(tasks)} TASK ELEMENTS]")
-                for t in tasks:
-                    try:
-                        t.click(force=True)
+        # 1. Check if it's a direct wrapper (e.g. window.conf_rew.link)
+        conf_link = page.evaluate("() => window.conf_rew && window.conf_rew.link")
+        if conf_link and conf_link != TARGET_URL:
+            extracted_url = conf_link
+        else:
+            # 2. Otherwise click tasks and wait up to 45s for WebSocket r: link
+            tasks = page.query_selector_all('[data-task]')
+            for t in tasks:
+                try:
+                    t.click(force=True)
+                    time.sleep(0.5)
+                    modal_btn = page.query_selector("body > div:last-child button:not([aria-label='Close'])")
+                    if modal_btn and modal_btn.is_visible():
+                        modal_btn.click(force=True)
                         time.sleep(0.5)
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
 
-            btn = page.query_selector("#d30unlockBtn.enabled, button.d30-unlock-btn.enabled")
-            if btn:
-                btn.click(force=True)
-                time.sleep(2)
-                if "speedy-links.com" not in page.url:
-                    final_url = page.url
+            for _ in range(90):
+                r_val = page.evaluate("() => window.__CAPTURED_R__")
+                if r_val:
+                    extracted_url = decode_r(r_val)
                     break
+                time.sleep(0.5)
 
-            time.sleep(0.5)
-
-        print("[WS LOG]", page.evaluate("() => window.__WS_LOG__"))
-        current_url = page.url
         browser.close()
 
-    if final_url and final_url.startswith("http") and "speedy-links.com" not in final_url:
-        send_tg(f"🔓 Bypassed:\n{final_url}")
+    if extracted_url and extracted_url.startswith("http"):
+        send_tg(f"🔓 Unwrapped Link:\n{extracted_url}", add_resolve_btn=True)
     else:
-        print("Could not auto-bypass. Final URL:", final_url or current_url)
-        send_tg(f"❌ Could not auto-bypass.\nLast URL: {final_url or current_url}")
+        send_tg(f"❌ Could not unwrap:\n{TARGET_URL}")
 
 if __name__ == "__main__":
     main()
