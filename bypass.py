@@ -40,7 +40,14 @@ def send_tg(msg, add_resolve_btn=False):
                 [{"text": "🔄 Resolve This Link", "callback_data": "byp|0"}]
             ]
         }
-    requests.post(TG, json=payload, timeout=20)
+    for attempt in range(3):
+        try:
+            r = requests.post(TG, json=payload, timeout=20)
+            print("[TG STATUS]", r.status_code)
+            return
+        except Exception as e:
+            print(f"[TG RETRY {attempt + 1}]", e)
+            time.sleep(2)
 
 def main():
     extracted_url = None
