@@ -56,7 +56,10 @@ def main():
 
         page = context.new_page()
         page.on("popup", lambda popup: popup.close())
-        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+        try:
+            page.goto(TARGET_URL, wait_until="commit", timeout=30000)
+        except Exception as e:
+            print("[GOTO NOTE]", e)
         time.sleep(3)
 
         # 1. Check if it's a direct wrapper (e.g. window.conf_rew.link)
