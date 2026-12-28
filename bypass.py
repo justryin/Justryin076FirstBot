@@ -56,14 +56,6 @@ def main():
     extracted_url = None
     start_url = TARGET_URL
 
-    try:
-        r = requests.head(start_url, allow_redirects=True, timeout=15)
-        if r.url and r.url.startswith("http"):
-            start_url = r.url
-            print("[RESOLVED REDIRECT]", start_url)
-    except Exception as e:
-        print("[HEAD NOTE]", e)
-
     with Stealth().use_sync(sync_playwright()) as p:
         browser = p.chromium.launch(
             headless=True,
@@ -80,17 +72,29 @@ def main():
         page = context.new_page()
         page.on("popup", lambda popup: popup.close())
 
-        page.goto(start_url, wait_until="domcontentloaded", timeout=30000)
+        try:
+            page.goto(start_url, wait_until="domcontentloaded", timeout=30000)
+        except Exception as e:
+            print("[GOTO NOTE]", e)
+
         print("[LOADED]", page.url, "|", page.title())
 
-        # Wait up to 45s for [data-task] elements to render
+        # Wait up to 45s for [data-task] elements to render (clicking UNLOCK CONTENT at 5s if needed)
         tasks = []
-        for _ in range(90):
+        for i in range(90):
             tasks = page.query_selector_all('[data-task]')
             if tasks:
                 break
+            if i == 10:
+                init_btn = page.query_selector("button:not(#d30unlockBtn)")
+                if init_btn:
+                    print("[CLICKING INIT BTN]", init_btn.inner_text().strip())
+                    try:
+                        init_btn.click(force=True)
+                    except Exception:
+                        pass
             time.sleep(0.5)
-
+          
         print(f"[TASKS FOUND] {len(tasks)}")
         if tasks:
             try:
