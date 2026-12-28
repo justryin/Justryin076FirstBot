@@ -1,0 +1,28 @@
+name: bypass
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Shortened URL to bypass"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  bypass:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install -q playwright requests
+          playwright install chromium
+      - run: python -u bypass.py "${{ inputs.url }}"
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ALLOWED_CHAT_ID: ${{ secrets.ALLOWED_CHAT_ID }}
