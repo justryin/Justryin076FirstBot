@@ -1,4 +1,4 @@
-import base64, os, sys, time, requests
+import base64, json, os, sys, time, requests
 from urllib.parse import urlparse, parse_qs
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
@@ -6,28 +6,6 @@ from playwright_stealth import Stealth
 TARGET_URL = sys.argv[1]
 CHAT = os.environ["ALLOWED_CHAT_ID"]
 TG = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendMessage"
-
-WS_HOOK_SCRIPT = """
-(() => {
-  window.__CAPTURED_R__ = null;
-  window.__WS_URL__ = null;
-  window.__WS_LOG__ = [];
-  const OrigWS = window.WebSocket;
-  window.WebSocket = function(url, protocols) {
-    window.__WS_URL__ = url;
-    window.__WS_LOG__.push("OPEN: " + url);
-    const ws = protocols ? new OrigWS(url, protocols) : new OrigWS(url);
-    ws.addEventListener("message", (event) => {
-      window.__WS_LOG__.push("MSG: " + String(event.data));
-      if (typeof event.data === "string" && event.data.startsWith("r:")) {
-        window.__CAPTURED_R__ = event.data.slice(2);
-      }
-    });
-    return ws;
-  };
-  window.WebSocket.prototype = OrigWS.prototype;
-})();
-"""
 
 def decode_r(encoded_str):
     raw = base64.b64decode(encoded_str)
@@ -53,8 +31,7 @@ def send_tg(msg, add_resolve_btn=False):
             time.sleep(2)
 
 def main():
-    extracted_url = None
-    start_url = TARGET_URL
+    captured = {"r": None, "ws_url": None, "tc_json": None, "tc_url": None}
 
     with Stealth().use_sync(sync_playwright()) as p:
         browser = p.chromium.launch(
@@ -67,85 +44,133 @@ def main():
             timezone_id="America/New_York",
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
         )
-        context.add_init_script(WS_HOOK_SCRIPT)
 
         page = context.new_page()
-        page.on("popup", lambda popup: popup.close())
+        page.on("popup", lambda popup: print("[POPUP]", popup.url))
+
+        def on_ws(ws):
+            captured["ws_url"] = ws.url
+            print("[WS OPEN]", ws.url)
+            def on_recv(payload):
+                s = str(payload)
+                print("[WS RECV]", s[:200])
+                if s.startswith("r:"):
+                    captured["r"] = s[2:]
+            ws.on("framereceived", on_recv)
+            ws.on("framesent", lambda payload: print("[WS SENT]", str(payload)[:200]))
+
+        page.on("websocket", on_ws)
+
+        def on_res(res):
+            if any(k in res.url for k in ("/tc", "/st", "/td", "speedy-links", "best-links", "loot")):
+                print("[RES]", res.status, res.url)
+                if "/tc" in res.url and res.status == 200:
+                    try:
+                        captured["tc_url"] = res.url
+                        captured["tc_json"] = res.json()
+                        print("[TC JSON]", json.dumps(captured["tc_json"])[:800])
+                    except Exception as e:
+                        print("[TC PARSE ERR]", e)
+
+        page.on("response", on_res)
 
         try:
-            page.goto(start_url, wait_until="domcontentloaded", timeout=30000)
+            page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
         except Exception as e:
             print("[GOTO NOTE]", e)
 
         print("[LOADED]", page.url, "|", page.title())
 
-        # Wait up to 45s for [data-task] elements to render (clicking UNLOCK CONTENT at 5s if needed)
+        # Wait up to 45s for [data-task] elements
         tasks = []
-        for i in range(90):
+        for _ in range(90):
             tasks = page.query_selector_all('[data-task]')
             if tasks:
                 break
-            if i == 10:
-                init_btn = page.query_selector("button:not(#d30unlockBtn)")
-                if init_btn:
-                    print("[CLICKING INIT BTN]", init_btn.inner_text().strip())
+            time.sleep(0.5)
+
+        print(f"[TASKS FOUND] {len(tasks)}")
+        print("[VISIBLE BUTTONS]", [b.inner_text().strip() for b in page.query_selector_all("button") if b.is_visible()])
+
+        # Strategy 1: Real click on tasks + dismiss/confirm any modal
+        for idx, t in enumerate(tasks):
+            try:
+                t.click(timeout=3000)
+                print(f"[TASK {idx} REAL CLICK OK]")
+            except Exception as e:
+                print(f"[TASK {idx} REAL CLICK BLOCKED]", str(e).splitlines()[0])
+                # Click whatever visible button is on top (e.g. UNLOCK CONTENT or modal button)
+                for b in page.query_selector_all("button"):
+                    if b.is_visible() and "UNLOCK" in b.inner_text().upper():
+                        print("[CLICKING OVERLAY BTN]", b.inner_text().strip())
+                        b.click(force=True)
+                        time.sleep(1)
+                try:
+                    t.click(force=True)
+                    print(f"[TASK {idx} FORCE CLICK OK]")
+                except Exception as e2:
+                    print(f"[TASK {idx} FORCE CLICK ERR]", str(e2).splitlines()[0])
+            time.sleep(1)
+
+            # Check if an early-task modal opened with an action button
+            for b in page.query_selector_all("button"):
+                txt = b.inner_text().strip()
+                if b.is_visible() and txt and txt.upper() not in ("UNLOCK CONTENT",):
+                    print("[CLICKING MODAL BTN]", txt)
                     try:
-                        init_btn.click(force=True)
+                        b.click(force=True)
                     except Exception:
                         pass
-            time.sleep(0.5)
-          
-        print(f"[TASKS FOUND] {len(tasks)}")
-        if tasks:
-            try:
-                tasks[0].click(force=True)
-            except Exception:
-                pass
-            time.sleep(2)
 
-        # Extract WebSocket host + uid/cat pairs and log /st beacon responses
-        ws_url = page.evaluate("() => window.__WS_URL__")
-        if ws_url:
-            parsed = urlparse(ws_url)
-            qs = parse_qs(parsed.query)
-            uids = qs.get("uid", [""])[0].split(",")
-            cats = qs.get("cat", [""])[0].split(",")
-            base_http = f"https://{parsed.netloc}"
-            st_urls = [f"{base_http}/st?uid={u}&tid={c}" for u, c in zip(uids, cats) if u and c]
-            print("[FIRING /ST BEACONS]", st_urls)
-            statuses = page.evaluate(
+        # Strategy 2: If WebSocket still didn't open, inspect DOM/iframes/scripts
+        if not captured["ws_url"]:
+            print("[NO WS YET - DUMPING DOM]", page.evaluate("() => document.body.innerHTML.slice(0, 1500)"))
+
+        # Strategy 3: Fire /st + action_pixel_url from captured /tc JSON and log exact HTTP status
+        if captured["tc_json"] and isinstance(captured["tc_json"], list):
+            ws_host = urlparse(captured["ws_url"]).netloc if captured["ws_url"] else urlparse(captured["tc_url"]).netloc
+            beacon_urls = []
+            for item in captured["tc_json"]:
+                urid = item.get("urid")
+                tid = item.get("task_id") or item.get("cat")
+                pix = item.get("action_pixel_url")
+                if urid and tid:
+                    beacon_urls.append(f"https://{ws_host}/st?uid={urid}&tid={tid}")
+                if pix:
+                    beacon_urls.append("https:" + pix if pix.startswith("//") else pix)
+            print("[TESTING BEACONS]", beacon_urls)
+            results = page.evaluate(
                 """async (urls) => {
                     const out = [];
                     for (const u of urls) {
                         try {
                             const r = await fetch(u, { credentials: 'include' });
-                            out.push(r.status + ' ' + (await r.text()).slice(0, 60));
+                            out.push(r.status + ' ' + u.slice(0, 55));
                         } catch (e) {
-                            out.push('ERR ' + e.message);
+                            out.push('ERR ' + e.message + ' ' + u.slice(0, 55));
                         }
                     }
                     return out;
                 }""",
-                st_urls,
+                beacon_urls,
             )
-            print("[ST RESPONSES]", statuses)
+            print("[BEACON RESULTS]", results)
 
-        # Wait up to 45s for WebSocket r:<encoded_url>
-        for _ in range(90):
-            r_val = page.evaluate("() => window.__CAPTURED_R__")
-            if r_val:
-                extracted_url = decode_r(r_val)
-                print("[DECODED R]", extracted_url)
+        # Wait up to 40s for WebSocket r: message
+        for _ in range(80):
+            if captured["r"]:
                 break
             time.sleep(0.5)
 
-        print("[WS LOG]", page.evaluate("() => window.__WS_LOG__"))
+        final_link = decode_r(captured["r"]) if captured["r"] else None
+        print("[FINAL DECODED R]", final_link)
+        print("[FINAL CONF_REW]", page.evaluate("() => window.conf_rew && window.conf_rew.link"))
         browser.close()
 
-    if extracted_url and extracted_url.startswith("http"):
-        send_tg(f"🔓 Unwrapped Link:\n{extracted_url}", add_resolve_btn=True)
+    if final_link and final_link.startswith("http"):
+        send_tg(f"🔓 Unwrapped Link:\n{final_link}", add_resolve_btn=True)
     else:
-        send_tg(f"❌ Could not unwrap:\n{TARGET_URL}")
+        send_tg(f"❌ Could not auto-bypass (check GitHub Actions log for full telemetry):\n{TARGET_URL}")
 
 if __name__ == "__main__":
     main()
