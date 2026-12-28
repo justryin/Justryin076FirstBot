@@ -39,6 +39,7 @@ def send_tg(msg, add_resolve_btn=False):
 
 def main():
     state = {"r": None, "ws_url": None, "tc_json": None}
+    TASK_SELECTOR = "[data-task], [data-d30task], .d31-task-item"
 
     with Stealth().use_sync(sync_playwright()) as p:
         browser = p.chromium.launch(
@@ -53,8 +54,6 @@ def main():
         )
 
         page = context.new_page()
-        page.on("console", lambda msg: log(f"CONSOLE [{msg.type}]: {msg.text}"))
-        page.on("pageerror", lambda err: log(f"PAGEERROR: {err}"))
         page.on("popup", lambda popup: (log(f"POPUP: {popup.url}"), popup.close()))
 
         def on_ws(ws):
@@ -84,15 +83,15 @@ def main():
         except Exception as e:
             log(f"GOTO note: {e}")
 
-        # Wait up to 35s for [data-d30task] elements
+        # Wait up to 35s for either 30.js or 31.js task elements
         tasks = []
         for _ in range(70):
-            tasks = page.query_selector_all("[data-d30task]")
+            tasks = page.query_selector_all(TASK_SELECTOR)
             if tasks:
                 break
             time.sleep(0.5)
 
-        log(f"D30TASKS found: {len(tasks)}")
+        log(f"Tasks found: {len(tasks)}")
         with open("forensics/01_before_click.html", "w", encoding="utf-8") as f:
             f.write(page.content())
         page.screenshot(path="forensics/01_before_click.png", full_page=False)
@@ -102,13 +101,10 @@ def main():
                 t.click(timeout=5000)
                 log(f"Task {idx} clicked")
                 time.sleep(1.5)
-                for b in page.query_selector_all("#d30root button:not(#d30unlockBtn)"):
-                    if b.is_visible():
-                        txt = b.inner_text().strip()
-                        if txt:
-                            log(f"Modal btn click: {txt}")
-                            b.click(force=True)
-                            time.sleep(1)
+                # Close any early-task modal if opened (both d30 and d31)
+                for b in page.query_selector_all("button"):
+                    if b.is_visible() and b.inner_text().strip() in ("×", "Close"):
+                        b.click(force=True)
             except Exception as e:
                 log(f"Task {idx} err: {str(e).splitlines()[0]}")
 
@@ -124,7 +120,8 @@ def main():
                 break
             time.sleep(0.5)
 
-        log(f"Progress: {page.evaluate('() => document.querySelector(\"#d30progressCount\")?.innerText')}")
+        progress = page.evaluate("() => document.querySelector('#d30progressCount, .d31-progress-counter')?.innerText")
+        log(f"Progress: {progress}")
         with open("forensics/02_final.html", "w", encoding="utf-8") as f:
             f.write(page.content())
         page.screenshot(path="forensics/02_final.png", full_page=False)
