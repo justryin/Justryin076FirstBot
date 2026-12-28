@@ -1,4 +1,5 @@
 import base64, os, sys, time, requests
+from urllib.parse import urlparse, parse_qs
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
 
@@ -9,9 +10,11 @@ TG = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendM
 WS_HOOK_SCRIPT = """
 (() => {
   window.__CAPTURED_R__ = null;
+  window.__WS_URL__ = null;
   window.__WS_LOG__ = [];
   const OrigWS = window.WebSocket;
   window.WebSocket = function(url, protocols) {
+    window.__WS_URL__ = url;
     window.__WS_LOG__.push("OPEN: " + url);
     const ws = protocols ? new OrigWS(url, protocols) : new OrigWS(url);
     ws.addEventListener("message", (event) => {
@@ -81,19 +84,30 @@ def main():
         time.sleep(3)
         print("[LOADED]", page.url, "|", page.title())
 
-        # Click tasks to trigger WebSocket and server-side task timer
+        # Click first task to trigger WebSocket connection
         tasks = page.query_selector_all('[data-task]')
         print(f"[TASKS FOUND] {len(tasks)}")
-        for t in tasks:
+        if tasks:
             try:
-                t.click(force=True)
-                time.sleep(0.5)
-                modal_btn = page.query_selector("body > div:last-child button:not([aria-label='Close'])")
-                if modal_btn and modal_btn.is_visible():
-                    modal_btn.click(force=True)
-                    time.sleep(0.5)
+                tasks[0].click(force=True)
             except Exception:
                 pass
+            time.sleep(2)
+
+        # Extract WebSocket host + uid/cat pairs and fire /st start beacons directly
+        ws_url = page.evaluate("() => window.__WS_URL__")
+        if ws_url:
+            parsed = urlparse(ws_url)
+            qs = parse_qs(parsed.query)
+            uids = qs.get("uid", [""])[0].split(",")
+            cats = qs.get("cat", [""])[0].split(",")
+            base_http = f"https://{parsed.netloc}"
+            st_urls = [f"{base_http}/st?uid={u}&tid={c}" for u, c in zip(uids, cats) if u and c]
+            print("[FIRING /ST BEACONS]", st_urls)
+            page.evaluate(
+                "(urls) => urls.forEach(u => fetch(u, { mode: 'no-cors', credentials: 'include' }))",
+                st_urls,
+            )
 
         # Wait up to 45s for WebSocket r:<encoded_url>
         for _ in range(90):
