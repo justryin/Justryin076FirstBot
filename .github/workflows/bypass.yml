@@ -20,7 +20,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: |
-          pip install -q playwright requests
+          pip install -q playwright playwright-stealth requests
           playwright install chromium
       - run: python -u bypass.py "${{ inputs.url }}"
         env:
