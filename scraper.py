@@ -1,5 +1,7 @@
 """Find 100%-off English Udemy coupons and send them to one Telegram chat."""
-import hashlib, html, json, os, queue, re, threading, time
+import collections, hashlib, html, json, os, queue, re, threading, time
+from datetime import datetime
+from types import SimpleNamespace
 from urllib.parse import quote, unquote, urljoin, urlparse
 
 from curl_cffi import requests  # imitates Chrome, so fewer 403s
@@ -11,14 +13,17 @@ KV = (f"https://api.cloudflare.com/client/v4/accounts/{E['CF_ACCOUNT_ID']}"
       f"/storage/kv/namespaces/{E['CF_NAMESPACE_ID']}")
 AUTH = {"Authorization": f"Bearer {E['CF_API_TOKEN']}"}
 START = time.time()
-SCRAPE_SECONDS, RUN_SECONDS, DAY = 7 * 60, 11 * 60, 86400
+SCRAPE_SECONDS, RUN_SECONDS, DAY = 8 * 60, 11 * 60, 86400
 
 
-def wp(domain):  # WordPress sites: one request returns many posts with content
-    return f"https://{domain}/wp-json/wp/v2/posts?per_page=40&_fields=link,content"
+def wp(domain):
+    """Alternatives, tried in order until one works: WordPress API, RSS feed, homepage."""
+    base = f"https://{domain}"
+    return [(f"{base}/wp-json/wp/v2/posts?per_page=40&_fields=link,content",
+             f"{base}/feed/", f"{base}/")]
 
 
-# Add a site by adding a line.
+# Add a source by adding a line. A tuple means "alternatives".
 SITES = {
     "discudemy": ["https://www.discudemy.com/language/english",
                   "https://www.discudemy.com/language/english/2"],
@@ -27,29 +32,37 @@ SITES = {
                       "https://www.udemyfreebies.com/free-udemy-courses/2"],
     "realdiscount": ["https://cdn.real.discount/api/courses?page=1&limit=100"
                      "&sortBy=sale_start&store=Udemy&freeOnly=true"],
-    "idownloadcoupon": ["https://idownloadcoupon.com/wp-json/wc/store/v1/products"
-                        "?per_page=100&orderby=date"],
     "courson": ["https://courson.xyz/load-more-coupons"],
-    "couponscorpion": [wp("couponscorpion.com")],
-    "coursejoiner": [wp("www.coursejoiner.com")],
-    "onlinecourses": [wp("www.onlinecourses.ooo")],
-    "freebiesglobal": [wp("freebiesglobal.com")],
-    "geeksgod": [wp("geeksgod.com")],
-    "tutorialbar": [wp("www.tutorialbar.com")],
-    "coursecouponclub": [wp("coursecouponclub.com")],
-    "enext": ["https://e-next.in/e/udemy.php"],
-    "korshub": ["https://www.korshub.com/"],
-    "coursefolder": ["https://coursefolder.net/"],
-    "interviewgig": ["https://www.interviewgig.com/"],
+    "coursefolder": [("https://coursefolder.net/liveLanguage/English",
+                      "https://coursefolder.net/")],
+    "couponscorpion": wp("couponscorpion.com"),
+    "coursecouponclub": wp("coursecouponclub.com"),
+    "coursejoiner": wp("coursejoiner.com"),  # the www address has a bad certificate
+    "freebiesglobal": wp("freebiesglobal.com"),
+    "tutorialbar": wp("www.tutorialbar.com"),
     "udemyxpert": ["https://udemyxpert.com/"],
-    "udemycoupons.me": ["https://udemycoupons.me/"],
+    "onlinecourses": wp("www.onlinecourses.ooo"),
+    "idownloadcoupon": [("https://idownloadcoupon.com/product-category/udemy-2/",
+                         "https://idownloadcoupon.com/feed/?post_type=product")],
+    "interviewgig": wp("www.interviewgig.com"),
+    "korshub": wp("korshub.com"),
+    "geeksgod": wp("geeksgod.com"),
+    "enext": ["https://e-next.in/e/udemy.php"],
+    "udemycoupons.me": wp("udemycoupons.me"),
 }
+# Public Telegram channels (web preview). Only posts from the last 2 days count.
+for name in ("idownloadcoupon", "coursefolder", "coursejoiner", "korshub_udemyfreecourses",
+             "EnextUdemyCoupons", "udemyoff", "Udemy_Free_Course_s", "udemycodes",
+             "FreeUdemyCourses4All", "freecouponsudemy", "FREE_UDEMY_COURSES1",
+             "udemy_coupons1", "udemy_coupon_4_u"):
+    SITES[f"t.me/{name}"] = [f"https://t.me/s/{name}"]
 
 COUPON = re.compile(r"https?://(?:www\.)?udemy\.com/course/([\w-]+)/?\?[^\s\"'<>\\]*?"
                     r"couponCode=([\w.-]+)", re.I)
 HREF = re.compile(r"href=[\"']([^\"'#]+)", re.I)
-HOP = re.compile(r"/(go|out|redirect|visit)/|/scripts/udemy/out", re.I)
+HOP = re.compile(r"/(go|out|redirect|visit)/|/scripts/udemy/out|/udemy/\d+", re.I)
 ASSET = re.compile(r"\.(css|js|png|jpe?g|webp|svg|ico|xml|woff2?)$", re.I)
+NOT_A_POST_HOST = ("t.me", "telegram.me", "udemy.com", "youtube.com", "whatsapp.com")
 NOT_ENGLISH = re.compile(r"\b(curso|para|desde|cómo|como|aprende|für|und|avec|pour|les|"
                          r"formation|corso|eğitimi|kursu|dengan|untuk)\b", re.I)
 
@@ -66,18 +79,61 @@ def coupons(text):
     return {(slug.lower(), code.rstrip(".")) for slug, code in COUPON.findall(text)}
 
 
-def get(session, url):
+def get(session, url, timeout=20):
     try:
-        return session.get(url, timeout=20)
+        return session.get(url, timeout=timeout)
     except Exception:
         return None
 
 
+def looks_like_post(url):
+    p = urlparse(url)
+    last = p.path.rstrip("/").split("/")[-1]
+    return (url.startswith("http") and last.count("-") >= 2 and not ASSET.search(last)
+            and not re.search(r"/(category|tag)/", p.path)
+            and p.netloc.removeprefix("www.") not in NOT_A_POST_HOST)
+
+
+def read(listing, text):
+    """Split a listing into coupons shown directly and detail pages still to open."""
+    host = urlparse(listing).netloc.removeprefix("www.")
+    if host == "t.me":
+        blocks = []
+        for post in text.split('class="tgme_widget_message_wrap')[1:]:
+            stamp = re.search(r'datetime="([^"]+)"', post)
+            if stamp and datetime.fromisoformat(stamp[1]).timestamp() > START - 2 * DAY:
+                links = map(html.unescape, HREF.findall(post))
+                blocks.append((post, [u for u in links if looks_like_post(u)]))
+    else:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            if not (text.lstrip().startswith("<?xml") and "<item>" in text):  # plain HTML
+                links = (urljoin(listing, html.unescape(h)) for h in HREF.findall(text))
+                pages = [u for u in links if looks_like_post(u)
+                         and urlparse(u).netloc.removeprefix("www.") == host]
+                return coupons(text), list(dict.fromkeys(pages))
+            blocks = [(item, re.findall(r"<link>\s*(https?://[^<\s]+)", item)[:1])
+                      for item in text.split("<item>")[1:]]
+        else:
+            if not isinstance(data, list):  # JSON API
+                return coupons(text), []
+            blocks = [(json.dumps(p), [p["link"]]) for p in data  # WordPress API
+                      if isinstance(p, dict) and p.get("link")]
+    direct, pages = set(), []
+    for body, links in blocks:
+        found = coupons(body)
+        direct |= found
+        if not found:
+            pages += links
+    return direct, list(dict.fromkeys(pages))
+
+
 def resolve(session, url):
-    """Coupons on a detail page. None means the fetch failed, so retry next run."""
+    """(coupons, problem). coupons is None if the page could not be fetched."""
     r = get(session, url)
     if r is None or r.status_code != 200:
-        return None
+        return None, "timeout" if r is None else r.status_code
     found = coupons(str(r.url)) | coupons(r.text)
     if not found:
         hops = [urljoin(url, html.unescape(h)) for h in HREF.findall(r.text)]
@@ -87,71 +143,19 @@ def resolve(session, url):
                 found |= coupons(str(r2.url)) | coupons(r2.text)
             if found:
                 break
-    return found
-
-
-def detail_links(listing, page):
-    host = urlparse(listing).netloc.removeprefix("www.")
-    links = []
-    for href in HREF.findall(page):
-        url = urljoin(listing, html.unescape(href))
-        p = urlparse(url)
-        last = p.path.rstrip("/").split("/")[-1]
-        if (p.netloc.removeprefix("www.") == host and last.count("-") >= 2
-                and not ASSET.search(last) and not re.search(r"/(category|tag)/", p.path)):
-            links.append(url)
-    return list(dict.fromkeys(links))
-
-
-def crawl(name, listings, seen, out, stats):
-    session = requests.Session(impersonate="chrome")
-    deadline = START + SCRAPE_SECONDS
-    stats[name] = {"coupons": 0, "status": []}
-    for listing in listings:
-        try:
-            if name == "courson":
-                r = session.post(listing, json={"filters": {}, "offset": 0}, timeout=20)
-                direct = {(c["id_name"].lower(), c["coupon_code"]) for c in r.json()["coupons"]}
-                details = []
-            else:
-                r = session.get(listing, timeout=20)
-                direct, details = coupons(r.text), []
-                try:
-                    data = r.json()
-                except Exception:
-                    data = None
-                if isinstance(data, list):  # WordPress: open only posts lacking a link
-                    details = [p["link"] for p in data if isinstance(p, dict)
-                               and p.get("link") and not coupons(json.dumps(p))]
-                elif data is None:
-                    details = detail_links(listing, r.text)
-            stats[name]["status"].append(r.status_code)
-            if direct:
-                stats[name]["coupons"] += len(direct)
-                out.put((None, direct))
-            for url in details[:60]:
-                if time.time() > deadline:
-                    return
-                if seen.get(key(url), 0) > time.time():
-                    continue
-                found = resolve(session, url)
-                if found is not None:
-                    stats[name]["coupons"] += len(found)
-                    out.put((url, found))
-                time.sleep(0.3)
-        except Exception as exc:
-            stats[name]["status"].append(type(exc).__name__)
+    return found, None
 
 
 def udemy_info(session, slug):
     """(course_id, title, language); any of them may be None if Udemy blocks us."""
-    r = get(session, f"https://www.udemy.com/api-2.0/courses/{slug}/?fields[course]=title,locale")
+    api = f"https://www.udemy.com/api-2.0/courses/{slug}/?fields[course]=title,locale"
+    r = get(session, api, 8)
     try:
         d = r.json()
         return d["id"], d.get("title"), (d.get("locale") or {}).get("locale")
     except Exception:
         pass
-    r = get(session, f"https://www.udemy.com/course/{slug}/")
+    r = get(session, f"https://www.udemy.com/course/{slug}/", 8)
     if r is None or r.status_code != 200:
         return None, None, None
     page = html.unescape(r.text)
@@ -164,7 +168,7 @@ def udemy_info(session, slug):
 def is_free(session, course_id, code):
     """True = 100% off, False = paid or expired, None = could not check."""
     r = get(session, "https://www.udemy.com/api-2.0/course-landing-components/"
-                     f"{course_id}/me/?components=purchase&couponCode={quote(code)}")
+                     f"{course_id}/me/?components=purchase&couponCode={quote(code)}", 8)
     try:
         p = r.json()["purchase"]["data"]["pricing_result"]
         return p.get("discount_percent") == 100 or p["price"]["amount"] == 0
@@ -176,6 +180,82 @@ def looks_english(title):
     letters = [c for c in title if c.isalpha()]
     return (not NOT_ENGLISH.search(title)
             and sum(c.isascii() for c in letters) >= 0.9 * len(letters))
+
+
+def check(ctx, session, slug, code):
+    """Claim a coupon and decide what to do with it. None = nothing to do."""
+    short_id = key(slug)
+    done_key = f"{short_id}:{code.upper()}"
+    with ctx.lock:  # several sources list the same coupon
+        if done_key in ctx.claimed:
+            return None
+        ctx.claimed.add(done_key)
+    if short_id in ctx.blocked or done_key in ctx.done:
+        ctx.tally["already sent/owned/ignored"] += 1
+        return None
+    cid = title = lang = free = None
+    with ctx.slots:  # at most 4 Udemy requests at once
+        if ctx.info_fails < 5:  # stop wasting time once Udemy is clearly blocking
+            cid, title, lang = udemy_info(session, slug)
+            ctx.info_fails = 0 if cid else ctx.info_fails + 1
+        title = title or slug.replace("-", " ").title()
+        english = lang.lower().startswith("en") if lang else looks_english(title)
+        muted = any(w in title.lower() for w in ctx.words)
+        if english and not muted and cid and ctx.price_fails < 5:
+            free = is_free(session, cid, code)
+            ctx.price_fails = ctx.price_fails + 1 if free is None else 0
+    verdict = ("not English" if not english else "muted" if muted
+               else "expired" if free is False else "send")
+    return SimpleNamespace(id=short_id, done_key=done_key, slug=slug, code=code,
+                           title=title, verdict=verdict, verified=free is True)
+
+
+def crawl(name, listings, ctx):
+    session = requests.Session(impersonate="chrome")
+    stat = ctx.stats[name]
+    for group in listings:
+        for listing in ([group] if isinstance(group, str) else group):
+            if time.time() > START + SCRAPE_SECONDS:
+                return
+            try:
+                if name == "courson":
+                    r = session.post(listing, json={"filters": {}, "offset": 0}, timeout=20)
+                else:
+                    r = session.get(listing, timeout=20)
+                stat["listing"].append(r.status_code)
+                if r.status_code != 200:
+                    continue
+                if name == "courson":
+                    direct = {(c["id_name"].lower(), c["coupon_code"]) for c in r.json()["coupons"]}
+                    pages = []
+                else:
+                    direct, pages = read(listing, r.text)
+                if not (direct or pages):
+                    continue  # try the next alternative
+                stat["coupons"] += len(direct)
+                for slug, code in direct:
+                    if time.time() > START + SCRAPE_SECONDS:
+                        return
+                    result = check(ctx, session, slug, code)
+                    if result:
+                        ctx.out.put((None, [result]))
+                for url in pages[:60]:
+                    if time.time() > START + SCRAPE_SECONDS:
+                        return
+                    if ctx.pages.get(key(url), 0) > START:
+                        stat["cached"] += 1
+                        continue
+                    found, problem = resolve(session, url)
+                    if found is None:
+                        stat["failed"][problem] += 1
+                        continue
+                    stat["opened"] += 1
+                    stat["coupons"] += len(found)
+                    ctx.out.put((url, [check(ctx, session, s, c) for s, c in found]))
+                    time.sleep(0.3)
+                break
+            except Exception as exc:
+                stat["listing"].append(type(exc).__name__)
 
 
 def kv_get(name):
@@ -204,14 +284,15 @@ def save(state):
                  headers={**AUTH, "Content-Type": "application/octet-stream"}).raise_for_status()
 
 
-def send(title, code, short_id, url, verified, silent):
-    text = (f"🎓 <b>{html.escape(title)}</b>\n"
-            f"🎟️ Code: <code>{html.escape(code)}</code> | ID: <code>{short_id}</code>")
-    if not verified:
+def send(c, silent):
+    url = f"https://www.udemy.com/course/{c.slug}/?couponCode={quote(c.code)}"
+    text = (f"🎓 <b>{html.escape(c.title)}</b>\n"
+            f"🎟️ Code: <code>{html.escape(c.code)}</code> | ID: <code>{c.id}</code>")
+    if not c.verified:
         text += "\n⚠️ Price not verified. Check that it shows Free."
     keyboard = [[{"text": "🔗 Open coupon", "url": url}],
-                [{"text": "✅ Enrolled", "callback_data": f"e|{short_id}"},
-                 {"text": "❌ Expired", "callback_data": f"x|{short_id}"}]]
+                [{"text": "✅ Enrolled", "callback_data": f"e|{c.id}"},
+                 {"text": "❌ Expired", "callback_data": f"x|{c.id}"}]]
     body = {"chat_id": CHAT, "text": text, "parse_mode": "HTML",
             "disable_notification": silent, "link_preview_options": {"is_disabled": True},
             "reply_markup": {"inline_keyboard": keyboard}}
@@ -231,62 +312,58 @@ def main():
     if kv_get("setup") is None:
         print("Setup not finished: send /start to your bot and tap Done.")
         return
-    state = json.loads(kv_get("state") or '{"done": {}, "seen": {}}')
-    state = {name: {k: expiry for k, expiry in state[name].items() if expiry > START}
-             for name in ("done", "seen")}
+    old = json.loads(kv_get("state") or "{}")
+    # "pages" replaces the old "seen" cache, so every page gets re-read after this update
+    state = {n: {k: expiry for k, expiry in old.get(n, {}).items() if expiry > START}
+             for n in ("done", "pages")}
     blocked = {n.split(":", 1)[1] for n in kv_list("course:")}
     blocked |= {key(s.lower()) for s in json.loads(kv_get("library") or "[]")}
-    words = [n.split(":", 1)[1] for n in kv_list("kw:")]
-
-    out, stats = queue.Queue(), {}
-    threads = [threading.Thread(target=crawl, args=(n, u, state["seen"], out, stats), daemon=True)
+    ctx = SimpleNamespace(
+        blocked=blocked, words=[n.split(":", 1)[1] for n in kv_list("kw:")],
+        done=set(state["done"]), pages=dict(state["pages"]), claimed=set(),
+        lock=threading.Lock(), slots=threading.Semaphore(4), out=queue.Queue(),
+        info_fails=0, price_fails=0, tally=collections.Counter(),
+        stats={n: {"coupons": 0, "listing": [], "opened": 0, "cached": 0,
+                   "failed": collections.Counter()} for n in SITES})
+    threads = [threading.Thread(target=crawl, args=(n, u, ctx), daemon=True)
                for n, u in SITES.items()]
     for t in threads:
         t.start()
 
-    udemy = requests.Session(impersonate="chrome")
-    sent = 0
+    sent = unchecked = 0
     try:
         while time.time() < START + RUN_SECONDS:
             try:
-                source, found = out.get(timeout=1)
+                source, results = ctx.out.get(timeout=1)
             except queue.Empty:
-                if any(t.is_alive() for t in threads):
-                    continue
-                if out.empty():
+                if not any(t.is_alive() for t in threads) and ctx.out.empty():
                     break
                 continue
             complete = True
-            for slug, code in found:
-                if time.time() > START + RUN_SECONDS:
-                    complete = False
-                    break
-                short_id = key(slug)
-                done_key = f"{short_id}:{code.upper()}"
-                if short_id in blocked or done_key in state["done"]:
-                    continue
-                course_id, title, lang = udemy_info(udemy, slug)
-                title = title or slug.replace("-", " ").title()
-                english = lang.lower().startswith("en") if lang else looks_english(title)
-                if english and not any(w in title.lower() for w in words):
-                    free = is_free(udemy, course_id, code) if course_id else None
-                    if free is not False:
-                        url = f"https://www.udemy.com/course/{slug}/?couponCode={quote(code)}"
-                        if not send(title, code, short_id, url, free is True, sent > 0):
-                            complete = False  # not marked, so it is retried
-                            continue
-                        sent += 1
-                        if sent % 25 == 0:
-                            state["done"][done_key] = time.time() + 45 * DAY
-                            save(state)
-                state["done"][done_key] = time.time() + 45 * DAY
+            for c in filter(None, results):
+                if c.verdict == "send":
+                    if time.time() > START + RUN_SECONDS or not send(c, sent > 0):
+                        complete = False  # not marked, so it is retried next run
+                        continue
+                    sent += 1
+                    unchecked += not c.verified
+                else:
+                    ctx.tally[c.verdict] += 1
+                state["done"][c.done_key] = time.time() + 45 * DAY
+                if c.verdict == "send" and sent % 25 == 0:
+                    save(state)
             if source and complete:
-                state["seen"][key(source)] = time.time() + (2 * DAY if found else DAY / 4)
+                state["pages"][key(source)] = time.time() + (2 * DAY if results else DAY / 4)
     finally:
         save(state)
-        print(f"Sent {sent}")
-        for name, s in sorted(stats.copy().items()):
-            print(f"{name:18} coupons={s['coupons']:<4} status={s['status']}")
+        print(f"Sent {sent} ({unchecked} without a price check)")
+        print(f"Unique coupons: {len(ctx.claimed)} | "
+              + ", ".join(f"{k}: {v}" for k, v in ctx.tally.most_common()))
+        if not ctx.out.empty():
+            print("Ran out of time; the rest follows in the next run")
+        for name, s in ctx.stats.items():
+            print(f"{name:32} coupons={s['coupons']:<4} listing={s['listing']} "
+                  f"pages={s['opened']} cached={s['cached']} failed={dict(s['failed'])}")
 
 
 if __name__ == "__main__":
