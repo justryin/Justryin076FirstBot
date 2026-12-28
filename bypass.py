@@ -94,7 +94,7 @@ def main():
                 pass
             time.sleep(2)
 
-        # Extract WebSocket host + uid/cat pairs and fire /st start beacons directly
+        # Extract WebSocket host + uid/cat pairs and log /st beacon responses
         ws_url = page.evaluate("() => window.__WS_URL__")
         if ws_url:
             parsed = urlparse(ws_url)
@@ -104,10 +104,22 @@ def main():
             base_http = f"https://{parsed.netloc}"
             st_urls = [f"{base_http}/st?uid={u}&tid={c}" for u, c in zip(uids, cats) if u and c]
             print("[FIRING /ST BEACONS]", st_urls)
-            page.evaluate(
-                "(urls) => urls.forEach(u => fetch(u, { mode: 'no-cors', credentials: 'include' }))",
+            statuses = page.evaluate(
+                """async (urls) => {
+                    const out = [];
+                    for (const u of urls) {
+                        try {
+                            const r = await fetch(u, { credentials: 'include' });
+                            out.push(r.status + ' ' + (await r.text()).slice(0, 60));
+                        } catch (e) {
+                            out.push('ERR ' + e.message);
+                        }
+                    }
+                    return out;
+                }""",
                 st_urls,
             )
+            print("[ST RESPONSES]", statuses)
 
         # Wait up to 45s for WebSocket r:<encoded_url>
         for _ in range(90):
