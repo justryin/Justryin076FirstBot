@@ -9,10 +9,13 @@ TG = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendM
 WS_HOOK_SCRIPT = """
 (() => {
   window.__CAPTURED_R__ = null;
+  window.__WS_LOG__ = [];
   const OrigWS = window.WebSocket;
   window.WebSocket = function(url, protocols) {
+    window.__WS_LOG__.push("OPEN: " + url);
     const ws = protocols ? new OrigWS(url, protocols) : new OrigWS(url);
     ws.addEventListener("message", (event) => {
+      window.__WS_LOG__.push("MSG: " + String(event.data).slice(0, 120));
       if (typeof event.data === "string" && event.data.startsWith("r:")) {
         window.__CAPTURED_R__ = event.data.slice(2);
       }
@@ -58,18 +61,26 @@ def main():
         context.on("page", lambda p_new: p_new.close())
 
         page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(3)
 
-        # Wait for tasks to render, then click all visible tasks to trigger WebSocket completion
+        # Click any initial "UNLOCK CONTENT" button if present before #d30root loads
+        init_btn = page.query_selector("button:not(#d30unlockBtn)")
+        if init_btn:
+            print("[CLICKING INITIAL BUTTON]", init_btn.inner_text().strip())
+            try:
+                init_btn.click(force=True)
+                time.sleep(2)
+            except Exception as e:
+                print("[INIT BTN ERR]", e)
+
         clicked = False
-        for _ in range(90):
-            # 1. Check if WebSocket already delivered the encoded destination URL
+        for i in range(90):
             r_val = page.evaluate("() => window.__CAPTURED_R__")
             if r_val:
                 final_url = decode_r(r_val)
                 print("[DECODED WS R]", final_url)
                 break
 
-            # 2. Click tasks once they appear to start the server-side timer & WebSocket
             if not clicked:
                 tasks = page.query_selector_all('#d30root [data-task]')
                 if tasks:
@@ -81,8 +92,9 @@ def main():
                         except Exception:
                             pass
                     clicked = True
+                elif i == 6:
+                    print("[D30ROOT HTML]", page.evaluate("() => document.querySelector('#d30root')?.innerHTML?.slice(0, 600) || 'NO_D30ROOT'"))
 
-            # 3. Check if unlock button enabled
             btn = page.query_selector("#d30unlockBtn.enabled, button.d30-unlock-btn.enabled")
             if btn:
                 print("[UNLOCK BTN ENABLED]")
@@ -97,6 +109,7 @@ def main():
 
             time.sleep(0.5)
 
+        print("[WS LOG]", page.evaluate("() => window.__WS_LOG__"))
         current_url = page.url
         browser.close()
 
