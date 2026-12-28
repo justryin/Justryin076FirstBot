@@ -6,6 +6,14 @@ TARGET_URL = sys.argv[1]
 CHAT = os.environ["ALLOWED_CHAT_ID"]
 TG = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendMessage"
 
+os.makedirs("forensics", exist_ok=True)
+LOG_LINES = []
+
+def log(msg):
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    print(line)
+    LOG_LINES.append(line)
+
 def decode_r(encoded_str):
     raw = base64.b64decode(encoded_str)
     key = raw[:5]
@@ -23,10 +31,10 @@ def send_tg(msg, add_resolve_btn=False):
     for attempt in range(3):
         try:
             r = requests.post(TG, json=payload, timeout=20)
-            print("[TG STATUS]", r.status_code)
+            log(f"TG status: {r.status_code}")
             return
         except Exception as e:
-            print(f"[TG RETRY {attempt + 1}]", e)
+            log(f"TG retry {attempt + 1}: {e}")
             time.sleep(2)
 
 def main():
@@ -45,82 +53,93 @@ def main():
         )
 
         page = context.new_page()
-        page.on("popup", lambda popup: (print("[POPUP]", popup.url), popup.close()))
+        page.on("console", lambda msg: log(f"CONSOLE [{msg.type}]: {msg.text}"))
+        page.on("pageerror", lambda err: log(f"PAGEERROR: {err}"))
+        page.on("popup", lambda popup: (log(f"POPUP: {popup.url}"), popup.close()))
 
         def on_ws(ws):
             state["ws_url"] = ws.url
-            print("[WS OPEN]", ws.url)
+            log(f"WS OPEN: {ws.url}")
             ws.on("framereceived", lambda payload: (
-                print("[WS RECV]", str(payload)[:160]),
+                log(f"WS RECV: {str(payload)[:160]}"),
                 state.update({"r": str(payload)[2:]}) if str(payload).startswith("r:") else None
             ))
 
         page.on("websocket", on_ws)
 
         def on_res(res):
-            if "/tc" in res.url and res.status == 200:
-                try:
-                    state["tc_json"] = res.json()
-                    print("[TC COUNT]", len(state["tc_json"]))
-                except Exception:
-                    pass
+            if any(k in res.url for k in ("/tc", "/st", "/td", "speedy-links", "onsultingco")):
+                log(f"RES {res.status}: {res.url}")
+                if "/tc" in res.url and res.status == 200:
+                    try:
+                        state["tc_json"] = res.json()
+                        log(f"TC items: {len(state['tc_json'])}")
+                    except Exception as e:
+                        log(f"TC parse err: {e}")
 
         page.on("response", on_res)
 
         try:
             page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
         except Exception as e:
-            print("[GOTO NOTE]", e)
+            log(f"GOTO note: {e}")
 
-        # Wait up to 30s for [data-d30task] elements
+        # Wait up to 35s for [data-d30task] elements
         tasks = []
-        for _ in range(60):
+        for _ in range(70):
             tasks = page.query_selector_all("[data-d30task]")
             if tasks:
                 break
             time.sleep(0.5)
 
-        print(f"[D30TASKS FOUND] {len(tasks)}")
+        log(f"D30TASKS found: {len(tasks)}")
+        with open("forensics/01_before_click.html", "w", encoding="utf-8") as f:
+            f.write(page.content())
+        page.screenshot(path="forensics/01_before_click.png", full_page=False)
 
-        # Click each [data-d30task] row and confirm any task modal button that opens
         for idx, t in enumerate(tasks):
             try:
                 t.click(timeout=5000)
-                print(f"[TASK {idx} CLICKED]")
+                log(f"Task {idx} clicked")
                 time.sleep(1.5)
-                # If EARLY_TASK_MODAL popped up, click its visible action button (skip disabled #d30unlockBtn)
                 for b in page.query_selector_all("#d30root button:not(#d30unlockBtn)"):
                     if b.is_visible():
                         txt = b.inner_text().strip()
                         if txt:
-                            print(f"[MODAL BTN CLICK] {txt}")
+                            log(f"Modal btn click: {txt}")
                             b.click(force=True)
                             time.sleep(1)
             except Exception as e:
-                print(f"[TASK {idx} ERR]", str(e).splitlines()[0])
+                log(f"Task {idx} err: {str(e).splitlines()[0]}")
 
-        # Determine max wait from auto_complete_seconds in /tc (180s + 20s buffer)
         max_wait = 200
         if isinstance(state["tc_json"], list) and state["tc_json"]:
             ac = max((int(item.get("auto_complete_seconds") or 0) for item in state["tc_json"]), default=0)
             if ac > 0:
                 max_wait = min(ac + 25, 260)
 
-        print(f"[WAITING UP TO {max_wait}s FOR WS R:]")
+        log(f"Waiting up to {max_wait}s for WS r:")
         for _ in range(max_wait * 2):
             if state["r"]:
                 break
             time.sleep(0.5)
 
-        print("[PROGRESS]", page.evaluate("() => document.querySelector('#d30progressCount')?.innerText"))
+        log(f"Progress: {page.evaluate('() => document.querySelector(\"#d30progressCount\")?.innerText')}")
+        with open("forensics/02_final.html", "w", encoding="utf-8") as f:
+            f.write(page.content())
+        page.screenshot(path="forensics/02_final.png", full_page=False)
+
         final_link = decode_r(state["r"]) if state["r"] else None
-        print("[DECODED R]", final_link)
+        log(f"Decoded R: {final_link}")
         browser.close()
+
+    with open("forensics/events.log", "w", encoding="utf-8") as f:
+        f.write("\n".join(LOG_LINES))
 
     if final_link and final_link.startswith("http"):
         send_tg(f"🔓 Unwrapped Link:\n{final_link}", add_resolve_btn=True)
     else:
-        send_tg(f"❌ Could not auto-bypass after {max_wait}s:\n{TARGET_URL}")
+        send_tg(f"❌ Could not auto-bypass (artifacts saved):\n{TARGET_URL}")
 
 if __name__ == "__main__":
     main()
