@@ -57,52 +57,41 @@ def main():
         context.add_init_script(WS_HOOK_SCRIPT)
         page = context.new_page()
 
-        # Block popups/new tabs from opening ads when clicking tasks
-        context.on("page", lambda p_new: p_new.close())
+        popups = []
+        context.on("page", lambda p_new: popups.append(p_new))
 
-        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(3)
+        page.goto(TARGET_URL, wait_until="networkidle", timeout=30000)
+        print("[INITIAL HTML]", page.evaluate("() => document.body.innerHTML.slice(0, 1200)"))
 
-        # Click any initial "UNLOCK CONTENT" button if present before #d30root loads
-        init_btn = page.query_selector("button:not(#d30unlockBtn)")
+        init_btn = page.query_selector("button, a.btn")
         if init_btn:
             print("[CLICKING INITIAL BUTTON]", init_btn.inner_text().strip())
-            try:
-                init_btn.click(force=True)
-                time.sleep(2)
-            except Exception as e:
-                print("[INIT BTN ERR]", e)
+            init_btn.click(force=True)
+            time.sleep(3)
+            print("[AFTER CLICK HTML]", page.evaluate("() => document.body.innerHTML.slice(0, 1200)"))
+            print("[POPUPS OPENED]", [p_i.url for p_i in popups])
 
-        clicked = False
-        for i in range(90):
+        for i in range(40):
             r_val = page.evaluate("() => window.__CAPTURED_R__")
             if r_val:
                 final_url = decode_r(r_val)
                 print("[DECODED WS R]", final_url)
                 break
 
-            if not clicked:
-                tasks = page.query_selector_all('#d30root [data-task]')
-                if tasks:
-                    print(f"[CLICKING {len(tasks)} TASKS]")
-                    for t in tasks:
-                        try:
-                            t.click(force=True)
-                            time.sleep(0.5)
-                        except Exception:
-                            pass
-                    clicked = True
-                elif i == 6:
-                    print("[D30ROOT HTML]", page.evaluate("() => document.querySelector('#d30root')?.innerHTML?.slice(0, 600) || 'NO_D30ROOT'"))
+            tasks = page.query_selector_all('[data-task], .d30-task, [class*="task"]')
+            if tasks and i == 0:
+                print(f"[FOUND {len(tasks)} TASK ELEMENTS]")
+                for t in tasks:
+                    try:
+                        t.click(force=True)
+                        time.sleep(0.5)
+                    except Exception:
+                        pass
 
             btn = page.query_selector("#d30unlockBtn.enabled, button.d30-unlock-btn.enabled")
             if btn:
-                print("[UNLOCK BTN ENABLED]")
-                try:
-                    btn.click()
-                    time.sleep(2)
-                except Exception:
-                    pass
+                btn.click(force=True)
+                time.sleep(2)
                 if "speedy-links.com" not in page.url:
                     final_url = page.url
                     break
