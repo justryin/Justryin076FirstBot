@@ -53,9 +53,9 @@ def main():
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
         )
         context.add_init_script(WS_HOOK_SCRIPT)
-        context.on("page", lambda p_new: p_new.close())
 
         page = context.new_page()
+        page.on("popup", lambda popup: popup.close())
         page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
         time.sleep(3)
 
