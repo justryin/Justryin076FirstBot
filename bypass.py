@@ -53,7 +53,6 @@ def main():
     extracted_url = None
     start_url = TARGET_URL
 
-    # Resolve any initial 301/302 redirect (e.g. best-links.org -> speedy-links.com)
     try:
         r = requests.head(start_url, allow_redirects=True, timeout=15)
         if r.url and r.url.startswith("http"):
@@ -82,33 +81,28 @@ def main():
         time.sleep(3)
         print("[LOADED]", page.url, "|", page.title())
 
-        # 1. Check if it's a direct wrapper (e.g. window.conf_rew.link)
-        conf_link = page.evaluate("() => window.conf_rew && window.conf_rew.link")
-        print("[CONF_REW]", conf_link)
-        if conf_link and conf_link != start_url and conf_link != TARGET_URL:
-            extracted_url = conf_link
-        else:
-            # 2. Otherwise click tasks and wait up to 45s for WebSocket r: link
-            tasks = page.query_selector_all('[data-task]')
-            print(f"[TASKS FOUND] {len(tasks)}")
-            for t in tasks:
-                try:
-                    t.click(force=True)
-                    time.sleep(0.5)
-                    modal_btn = page.query_selector("body > div:last-child button:not([aria-label='Close'])")
-                    if modal_btn and modal_btn.is_visible():
-                        modal_btn.click(force=True)
-                        time.sleep(0.5)
-                except Exception:
-                    pass
-
-            for _ in range(90):
-                r_val = page.evaluate("() => window.__CAPTURED_R__")
-                if r_val:
-                    extracted_url = decode_r(r_val)
-                    print("[DECODED R]", extracted_url)
-                    break
+        # Click tasks to trigger WebSocket and server-side task timer
+        tasks = page.query_selector_all('[data-task]')
+        print(f"[TASKS FOUND] {len(tasks)}")
+        for t in tasks:
+            try:
+                t.click(force=True)
                 time.sleep(0.5)
+                modal_btn = page.query_selector("body > div:last-child button:not([aria-label='Close'])")
+                if modal_btn and modal_btn.is_visible():
+                    modal_btn.click(force=True)
+                    time.sleep(0.5)
+            except Exception:
+                pass
+
+        # Wait up to 45s for WebSocket r:<encoded_url>
+        for _ in range(90):
+            r_val = page.evaluate("() => window.__CAPTURED_R__")
+            if r_val:
+                extracted_url = decode_r(r_val)
+                print("[DECODED R]", extracted_url)
+                break
+            time.sleep(0.5)
 
         print("[WS LOG]", page.evaluate("() => window.__WS_LOG__"))
         browser.close()
