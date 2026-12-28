@@ -1,4 +1,4 @@
-import os, sys, time, requests
+import json, os, sys, time, requests
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
 
@@ -67,9 +67,22 @@ def main():
         context.add_init_script(INTERCEPT_SCRIPT)
         page = context.new_page()
 
-        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+        def log_response(res):
+            ct = res.headers.get("content-type", "")
+            if "json" in ct or "speedy-links" in res.url:
+                print(f"[RES] {res.status} {res.url}")
+                if "json" in ct:
+                    try:
+                        print("[JSON]", res.text()[:500])
+                    except Exception:
+                        pass
 
-        for _ in range(90):
+        page.on("response", log_response)
+        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+        time.sleep(3)
+        print("[TITLE]", page.title())
+
+        for i in range(60):
             current_url = page.url
             if "speedy-links.com" not in current_url:
                 final_url = current_url
@@ -77,6 +90,7 @@ def main():
 
             btn = page.query_selector("#d30unlockBtn.enabled, button.d30-unlock-btn.enabled")
             if btn:
+                print("[FOUND UNLOCK BTN]")
                 try:
                     with context.expect_page(timeout=8000) as new_page_info:
                         btn.click()
@@ -88,6 +102,11 @@ def main():
                     final_url = page.url
                 break
 
+            if i == 10:
+                buttons = [b.inner_text().strip() for b in page.query_selector_all("button, a.btn")]
+                print("[BUTTONS AT 5s]", buttons)
+                print("[BODY SNIPPET]", page.inner_text("body")[:400].replace("\n", " "))
+
             time.sleep(0.5)
 
         current_url = page.url
@@ -96,6 +115,7 @@ def main():
     if final_url and "speedy-links.com" not in final_url:
         send_tg(f"🔓 Bypassed:\n{final_url}")
     else:
+        print("Could not auto-bypass")
         send_tg(f"❌ Could not auto-bypass.\nLast URL: {current_url}")
 
 if __name__ == "__main__":
