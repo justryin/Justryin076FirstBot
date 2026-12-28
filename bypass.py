@@ -67,7 +67,7 @@ def main():
         page.on("websocket", on_ws)
 
         def on_res(res):
-            if any(k in res.url for k in ("/tc", "/st", "/td", "speedy-links", "onsultingco")):
+            if any(k in res.url for k in ("/tc", "/st", "/td", "/p?", "speedy-links", "onsultingco", "captcha")):
                 log(f"RES {res.status}: {res.url}")
                 if "/tc" in res.url and res.status == 200:
                     try:
@@ -101,12 +101,28 @@ def main():
                 t.click(timeout=5000)
                 log(f"Task {idx} clicked")
                 time.sleep(1.5)
-                # Close any early-task modal if opened (both d30 and d31)
                 for b in page.query_selector_all("button"):
                     if b.is_visible() and b.inner_text().strip() in ("×", "Close"):
                         b.click(force=True)
             except Exception as e:
                 log(f"Task {idx} err: {str(e).splitlines()[0]}")
+
+        # Inspect & interact with the Task 4 captcha iframe (iframe.jjfyuls)
+        time.sleep(3)
+        for frame in page.frames:
+            if "captcha" in frame.url or "nerventualken" in frame.url:
+                log(f"CAPTCHA FRAME URL: {frame.url}")
+                try:
+                    html_dump = frame.content()
+                    with open("forensics/captcha_frame.html", "w", encoding="utf-8") as f:
+                        f.write(html_dump)
+                    log(f"CAPTCHA FRAME HTML: {html_dump[:1000]}")
+                    btn = frame.query_selector("input[type='checkbox'], button, [role='checkbox'], #checkbox, .checkbox")
+                    if btn:
+                        log("Clicking captcha element inside iframe...")
+                        btn.click(force=True)
+                except Exception as e:
+                    log(f"Captcha frame err: {e}")
 
         max_wait = 200
         if isinstance(state["tc_json"], list) and state["tc_json"]:
