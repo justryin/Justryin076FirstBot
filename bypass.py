@@ -4,7 +4,7 @@ from playwright_stealth import Stealth
 
 TARGET_URL = sys.argv[1]
 CHAT = os.environ["ALLOWED_CHAT_ID"]
-TG = "https://telegram.org" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendMessage"
+TG = "https://api.telegram.org/bot" + os.environ["TELEGRAM_BOT_TOKEN"] + "/sendMessage"
 
 INTERCEPT_SCRIPT = """
 (() => {
